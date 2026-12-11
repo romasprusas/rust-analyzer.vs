@@ -103,7 +103,8 @@ public sealed class DebugLaunchTargetProvider : ILaunchDebugTargetProvider
                 clsidCustom = DebugEnginesGuids.NativeOnly_guid,
             };
 
-            VsShellUtilities.LaunchDebugger(serviceProvider, info);
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(ct);
+            LaunchWithIntegratedConsole(serviceProvider, info);
         }
         catch (KeyNotFoundException knfe)
         {
@@ -113,8 +114,70 @@ public sealed class DebugLaunchTargetProvider : ILaunchDebugTargetProvider
         }
         catch (Exception e)
         {
+            WriteLaunchDiagnostic($"LaunchDebugTargetAsync FAILED: hr=0x{e.HResult:X8} {e}");
             T.TrackException(e);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Launches through IVsDebugger4 with DBGLAUNCH_IntegratedConsole, like C++ projects do, so the program runs in
+    /// VsDebugConsole and its window honors "Automatically close the console when debugging stops" instead of
+    /// vanishing as soon as the program exits. Falls back to the original launch if that is refused.
+    /// </summary>
+    private static void LaunchWithIntegratedConsole(IServiceProvider serviceProvider, VsDebugTargetInfo info)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (serviceProvider.GetService(typeof(SVsShellDebugger)) is not IVsDebugger4 debugger)
+        {
+            WriteLaunchDiagnostic("IVsDebugger4 not available, legacy launch");
+            VsShellUtilities.LaunchDebugger(serviceProvider, info);
+            return;
+        }
+
+        var target = new VsDebugTargetInfo4
+        {
+            dlo = (uint)info.dlo,
+            LaunchFlags = info.grfLaunch | (uint)__VSDBGLAUNCHFLAGS158.DBGLAUNCH_IntegratedConsole,
+            bstrExe = info.bstrExe,
+            bstrArg = info.bstrArg,
+            bstrCurDir = info.bstrCurDir,
+            bstrEnv = info.bstrEnv,
+            bstrOptions = info.bstrOptions,
+            bstrPortName = info.bstrPortName,
+            bstrRemoteMachine = info.bstrRemoteMachine,
+            guidLaunchDebugEngine = info.clsidCustom,
+            guidPortSupplier = info.clsidPortSupplier,
+            fSendToOutputWindow = info.fSendStdoutToOutputWindow != 0,
+        };
+
+        try
+        {
+            var results = new VsDebugTargetProcessInfo[1];
+            debugger.LaunchDebugTargets4(1, new[] { target }, results);
+            WriteLaunchDiagnostic($"IntegratedConsole launch OK: exe='{info.bstrExe}' flags=0x{target.LaunchFlags:X}");
+        }
+        catch (Exception e)
+        {
+            WriteLaunchDiagnostic($"IntegratedConsole launch FAILED: exe='{info.bstrExe}' flags=0x{target.LaunchFlags:X} hr=0x{e.HResult:X8} {e}");
+            VsShellUtilities.LaunchDebugger(serviceProvider, info);
+            WriteLaunchDiagnostic("Legacy launch OK");
+        }
+    }
+
+    private static void WriteLaunchDiagnostic(string message)
+    {
+        try
+        {
+            File.AppendAllText(
+                Path.Combine(Path.GetTempPath(), "rust-analyzer-vs-launch.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 
